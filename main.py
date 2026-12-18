@@ -9,8 +9,8 @@ import os
 # ═════════════════════════════════════════════════════════════════════════════
 
 BOT_TOKEN    = os.getenv("BOT_TOKEN", "9203233761:AAH9cI75oQJzIHplHtRma6ZHbHfabQlTzmk")
-API_ID       = int(os.getenv("API_ID", "0"))
-API_HASH     = os.getenv("API_HASH", "")
+API_ID       = int(os.getenv("API_ID", "32570350"))
+API_HASH     = os.getenv("API_HASH", "9dd2795b6050236a6e8642595e06ded1")
 ADMIN_ID     = os.getenv("ADMIN_ID", "")          # optional — empty = admin commands disabled
 
 AES_SECRET   = os.getenv("AES_SECRET", "iM@2020null12345")
