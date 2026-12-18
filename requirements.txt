@@ -1,7 +1,1 @@
-# requirements.txt
-fastapi
-uvicorn
-telethon
-pymongo
-httpx
-pycryptodome
+requests>=2.31.0
